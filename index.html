@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>粒子煙幕桔梗 - 完整藝術版</title>
+    <style>
+        body { margin: 0; background-color: #000; overflow: hidden; cursor: pointer; }
+        #ui {
+            position: absolute; bottom: 30px; left: 50%; transform: translateX(-50%);
+            color: #d1c4e9; font-family: sans-serif; text-align: center;
+            pointer-events: none; width: 100%; text-shadow: 0 0 10px rgba(180,160,255,0.8);
+            z-index: 10;
+        }
+    </style>
+</head>
+<body>
+
+<div id="ui">
+    <p><b>【 啟動中，請稍候... 】</b></p>
+    <p id="status">正在加載數位藝術資產...</p>
+</div>
+
+<script type="importmap">
+    {
+        "imports": {
+            "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+            "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+        }
+    }
+</script>
+
+<script type="module">
+    import * as THREE from 'three';
+    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+    import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+
+    let audioContext, analyser, dataArray, audioSource, audioBuffer;
+    let isPlaying = false;
+    let isLoadingAudio = false;
+
+    // --- 1. 場景初始化 ---
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+    camera.position.set(0, 1, 6);
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    document.body.appendChild(renderer.domElement);
+
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+
+    // --- 2. 核心粒子 Shader 材質 ---
+    const particleMaterial = new THREE.ShaderMaterial({
+        uniforms: {
+            uTime: { value: 0 },
+            uAudio: { value: 0 },
+            uColor: { value: new THREE.Color(0x9a8cff) }
+        },
+        vertexShader: `
+            uniform float uTime;
+            uniform float uAudio;
+            attribute vec3 aRandom;
+            varying float vDistance;
+            varying vec3 vPos;
+
+            // 簡易噪聲函數：模擬流體煙霧感
+            float noise(vec3 p) {
+                return sin(p.x * 2.0 + uTime * 0.5) * cos(p.y * 2.5 + uTime * 0.5) * sin(p.z * 2.0 + uTime * 0.5);
+            }
+
+            void main() {
+                vPos = position;
+                vec3 pos = position;
+
+                // 基礎煙霧慢速漂浮
+                float drift = noise(pos * 0.8);
+                pos += drift * 0.15;
+
+                // 音頻激發的位移 (使用 aRandom 讓每個點抖動方向獨立)
+                pos += aRandom * uAudio * 1.5; 
+                
+                // 垂直微幅上升感
+                pos.y += sin(uTime * 0.4 + pos.x) * 0.08;
+
+                vec4 mvPosition = modelViewMatrix * vec4(pos, 1.0);
+                
+                // 粒子大小隨音量微幅擴張
+                gl_PointSize = (8.0 + uAudio * 25.0) * (1.0 / -mvPosition.z);
+                gl_Position = projectionMatrix * mvPosition;
+                vDistance = length(position);
+            }
+        `,
+        fragmentShader: `
+            uniform vec3 uColor;
+            uniform float uAudio;
+            varying vec3 vPos;
+            void main() {
+                float dist = length(gl_PointCoord - vec2(0.5));
+                if (dist > 0.5) discard;
+
+                // 顏色過渡：根部偏綠、花苞偏紫
+                vec3 lowColor = vec3(0.4, 0.8, 0.4);
+                vec3 finalColor = mix(lowColor, uColor, smoothstep(-0.3, 0.6, vPos.y));
+
+                float alpha = (0.5 - dist) * 2.0;
+                gl_FragColor = vec4(finalColor, alpha * (0.5 + uAudio * 0.5));
+            }
+        `,
+        transparent: true,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false
+    });
+
+    // --- 3. 加載桔梗模型 ---
+    let flowerParticles;
+    new GLTFLoader().load('./桔梗.glb', (gltf) => {
+        const positions = [];
+        gltf.scene.traverse(c => {
+            if (c.isMesh) {
+                const posAttr = c.geometry.attributes.position;
+                for (let i = 0; i < posAttr.count; i++) {
+                    positions.push(posAttr.getX(i), posAttr.getY(i), posAttr.getZ(i));
+                }
+            }
+        });
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+        
+        const rnds = new Float32Array(positions.length);
+        for (let i = 0; i < rnds.length; i++) rnds[i] = (Math.random() - 0.5) * 2.0;
+        geo.setAttribute('aRandom', new THREE.BufferAttribute(rnds, 3));
+
+        flowerParticles = new THREE.Points(geo, particleMaterial);
+        
+        // 置中模型
+        const box = new THREE.Box3().setFromObject(flowerParticles);
+        const center = box.getCenter(new THREE.Vector3());
+        flowerParticles.position.sub(center);
+        
+        scene.add(flowerParticles);
+    });
+
+    // 背景符號
+    const symbolCount = 150;
+    const symbolGeo = new THREE.BufferGeometry();
+    const symbolPos = new Float32Array(symbolCount * 3);
+    for(let i=0; i<symbolCount * 3; i++) symbolPos[i] = (Math.random() - 0.5) * 20;
+    symbolGeo.setAttribute('position', new THREE.BufferAttribute(symbolPos, 3));
+    const symbols = new THREE.Points(symbolGeo, new THREE.PointsMaterial({
+        color: 0xffffcc, size: 0.04, transparent: true, opacity: 0.4
+    }));
+    scene.add(symbols);
+
+    // --- 4. 音訊加速與啟動邏輯 ---
+    async function preloadAudio() {
+        if (isLoadingAudio) return;
+        isLoadingAudio = true;
+        try {
+            const response = await fetch('./music.mp3');
+            const arrayBuffer = await response.arrayBuffer();
+            audioContext = new (window.AudioContext || window.webkitAudioContext)();
+            audioBuffer = await audioContext.decodeAudioData(arrayBuffer);
+            
+            document.getElementById('status').innerText = "音樂就緒，點擊畫面啟動藝術同步";
+            document.querySelector('#ui p b').innerText = "【 點擊啟動 】";
+        } catch (e) {
+            console.error("預載音訊出錯:", e);
+            document.getElementById('status').innerText = "音訊加載失敗，請檢查路徑";
+        }
+    }
+    preloadAudio();
+
+    async function startExperience() {
+        if (isPlaying || !audioBuffer) return;
+        
+        if (audioContext.state === 'suspended') await audioContext.resume();
+
+        audioSource = audioContext.createBufferSource();
+        audioSource.buffer = audioBuffer;
+        analyser = audioContext.createAnalyser();
+        analyser.fftSize = 128; // 低延遲配置
+        dataArray = new Uint8Array(analyser.frequencyBinCount);
+
+        audioSource.connect(analyser);
+        analyser.connect(audioContext.destination);
+        audioSource.loop = true;
+        audioSource.start(0);
+
+        isPlaying = true;
+        document.getElementById('status').innerText = "同步成功：藝術律動中";
+        document.querySelector('#ui p b').innerText = "【 藝術同步中 】";
+    }
+
+    window.addEventListener('pointerdown', startExperience);
+
+    // --- 5. 動畫循環 ---
+    function animate() {
+        requestAnimationFrame(animate);
+        const time = performance.now() * 0.001;
+        
+        if (flowerParticles) flowerParticles.rotation.y += 0.0015;
+        symbols.rotation.y -= 0.0002;
+
+        if (isPlaying && analyser) {
+            analyser.getByteFrequencyData(dataArray);
+            let avg = 0;
+            // 抓取低頻節奏感
+            for (let i = 0; i < 8; i++) avg += dataArray[i];
+            avg /= 8;
+
+            // 極微動映射：縮減感應範圍，確保動作細膩
+            let target = Math.max((avg - 65) / 3000, 0); 
+            particleMaterial.uniforms.uAudio.value = THREE.MathUtils.lerp(
+                particleMaterial.uniforms.uAudio.value, Math.min(target, 0.05), 0.05
+            );
+        }
+        
+        particleMaterial.uniforms.uTime.value = time;
+        controls.update();
+        renderer.render(scene, camera);
+    }
+    animate();
+
+    window.addEventListener('resize', () => {
+        camera.aspect = window.innerWidth / window.innerHeight;
+        camera.updateProjectionMatrix();
+        renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+</script>
+</body>
+</html>
